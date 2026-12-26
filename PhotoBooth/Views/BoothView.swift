@@ -160,6 +160,10 @@ struct BoothView: View {
                 } else if !model.session.isDemo && !model.canStart {
                     Text(model.cameraStatus == "카메라 연결 대기" ? "카메라 케이블을 연결해 주세요." : model.cameraStatus).font(.callout).foregroundStyle(.secondary)
                 }
+                if !model.session.isDemo && !model.canStart && !model.busy {
+                    Button("카메라 다시 연결", action: model.refreshCamera)
+                        .buttonStyle(BoothSecondaryButtonStyle(compact: true))
+                }
             }.frame(maxWidth: 480)
         }
     }

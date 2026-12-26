@@ -166,34 +166,50 @@ enum BoothStage { case welcome, capture, selection, preview }
         prepareCamera(attachment: id)
     }
 
-    private func prepareCamera(attachment id: UUID) {
+    private func prepareCamera(attachment id: UUID, checkingExisting: Bool = false) {
         cameraStatus = "카메라 연결 중"
         operate {
             self.usbProof = false; self.cameraReady = false
             self.liveViewReady = false; self.liveViewImage = nil; self.liveViewUpdatedAt = nil; self.lastLiveViewData = nil
-            do {
-                try self.requireAttachment(id, sessionOpen: false)
-                try await self.transport.open()
-                try self.requireAttachment(id)
-                try await self.camera.connect()
-                try self.requireAttachment(id)
-                self.cameraReady = true
-                self.cameraName = "Sony A7 IV · \(self.camera.identity?.firmware ?? "")"
-                self.log("Sony PTP-V3 connected; checking live view without shutter")
-                self.cameraStatus = "라이브뷰 확인 중"
-                let frame = try await self.camera.liveViewFrame()
-                try self.requireAttachment(id)
-                try self.acceptLiveView(frame)
-                self.cameraStatus = "촬영 준비 완료"
-            } catch {
-                // A detached camera must never publish readiness for its replacement.
-                if self.transport.connectionID == id {
-                    self.cameraStatus = "카메라 연결 확인 필요"
-                    self.liveViewReady = false
+            for attempt in 0..<2 {
+                do {
+                    try self.requireAttachment(id, sessionOpen: false)
+                    // Never reset or repeat a shutter when an exposure may already exist.
+                    if self.session.pendingShot == nil && !self.diagnosticPending {
+                        try await self.transport.recoverSessionIfNeeded()
+                    }
+                    try await self.transport.open()
+                    try self.requireAttachment(id)
+                    if !checkingExisting || attempt > 0 { try await self.camera.connect() }
+                    try self.requireAttachment(id)
+                    self.cameraName = "Sony A7 IV · \(self.camera.identity?.firmware ?? "")"
+                    self.cameraStatus = "라이브뷰 확인 중"
+                    try self.acceptLiveView(await self.camera.liveViewFrame())
+                    try self.requireAttachment(id)
+                    self.cameraReady = true
+                    self.cameraStatus = "촬영 준비 완료"
+                    return
+                } catch {
+                    guard self.transport.connectionID == id else { throw error }
+                    self.cameraReady = false; self.liveViewReady = false
                     self.liveViewStatus = "라이브뷰 확인 전"
+                    self.cameraStatus = "카메라 연결 확인 필요"
+                    guard attempt == 0, !Task.isCancelled,
+                          self.session.pendingShot == nil, !self.diagnosticPending else { throw error }
+                    self.log("카메라 준비 재시도: \(error.localizedDescription)")
+                    self.cameraStatus = "카메라 다시 준비 중"
+                    try await Task.sleep(for: .seconds(1))
                 }
-                throw error
             }
+        }
+    }
+
+    func refreshCamera() {
+        guard !busy, !restoreFailed, !session.isDemo, isActive,
+              session.pendingShot == nil, !diagnosticPending else { return }
+        if let id = autoConnect.claim(deviceID: transport.connectionID, available: transport.canAutoConnect,
+                                      busy: busy, active: isActive, retry: true) {
+            prepareCamera(attachment: id, checkingExisting: cameraReady && transport.isOpen)
         }
     }
 
@@ -207,7 +223,10 @@ enum BoothStage { case welcome, capture, selection, preview }
     func activityChanged(active: Bool) {
         isActive = active
         if active {
-            Task { await self.discover() }
+            Task {
+                await self.discover()
+                self.refreshCamera()
+            }
         } else {
             stop()
         }
@@ -222,7 +241,12 @@ enum BoothStage { case welcome, capture, selection, preview }
                 try self.acceptLiveView(await self.camera.liveViewFrame())
                 self.cameraStatus = "촬영 준비 완료"
             }
-            catch { self.liveViewStatus = "라이브뷰 확인 실패"; throw error }
+            catch {
+                self.cameraReady = false
+                self.liveViewStatus = "라이브뷰 확인 실패"
+                self.cameraStatus = "카메라 다시 연결을 눌러 주세요"
+                throw error
+            }
         }
     }
 
@@ -387,6 +411,7 @@ enum BoothStage { case welcome, capture, selection, preview }
             session = BoothSession(isDemo: demo)
             try persist()
             thumbnails = [:]; composite = nil; stage = .welcome; message = nil
+            if !demo { refreshCamera() }
         } catch { message = error.localizedDescription }
     }
 

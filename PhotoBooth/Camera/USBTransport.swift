@@ -15,7 +15,7 @@ import BoothCore
     private(set) var connectionID: UUID?
     var canAutoConnect: Bool {
         guard let camera else { return false }
-        return !needsReplug && camera.capabilities.contains(ICDeviceCapability.cameraDeviceCanAcceptPTPCommands.rawValue)
+        return camera.capabilities.contains(ICDeviceCapability.cameraDeviceCanAcceptPTPCommands.rawValue)
     }
     private let browser = ICDeviceBrowser()
     private var camera: ICCameraDevice?
@@ -25,6 +25,9 @@ import BoothCore
     private var timer: Task<Void, Never>?
     private var openID: UUID?
     private var needsReplug = false
+    private var closingRequested = false
+    private var closer: CheckedContinuation<Void, any Error>?
+    private var closeTimer: Task<Void, Never>?
 
     override init() {
         super.init()
@@ -73,6 +76,35 @@ import BoothCore
         }
     }
 
+    /// Reopen only after ImageCaptureCore confirms that the old session is closed.
+    /// The caller must exclude outstanding exposure receipts before using this recovery.
+    func recoverSessionIfNeeded() async throws {
+        guard needsReplug else { return }
+        guard camera != nil, closer == nil, opener == nil, pending == nil else {
+            throw BoothError.unavailable("USB 연결 복구를 기다려 주세요.")
+        }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                closer = continuation
+                closeTimer = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(8)) } catch { return }
+                    self?.finishClose(BoothError.unavailable("USB 종료를 확인할 수 없습니다. 케이블을 다시 연결하세요."))
+                }
+                closeSession()
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.finishClose(CancellationError()) }
+        }
+        try Task.checkCancellation()
+    }
+
+    private func finishClose(_ error: (any Error)?) {
+        closeTimer?.cancel(); closeTimer = nil
+        let continuation = closer; closer = nil
+        if let error { continuation?.resume(throwing: error) }
+        else { continuation?.resume() }
+    }
+
     func send(_ opcode: UInt16, parameters: [UInt32], outData: Data?) async throws -> Data {
         try Task.checkCancellation()
         guard let camera, isOpen else { throw BoothError.unavailable("USB 세션이 닫혔습니다. 케이블을 다시 연결하세요.") }
@@ -105,9 +137,9 @@ import BoothCore
 
     func disconnect() {
         failAll(BoothError.unavailable("USB 연결을 종료했습니다."))
-        camera?.requestCloseSession()
         isOpen = false
         needsReplug = true
+        closeSession()
         onDisconnect?(); onChange?()
     }
 
@@ -116,7 +148,7 @@ import BoothCore
         failAll(CancellationError())
         isOpen = false
         needsReplug = true
-        camera?.requestCloseSession()
+        closeSession()
         onDisconnect?(); onChange?()
     }
 
@@ -141,7 +173,11 @@ import BoothCore
         continuation?.resume(with: result)
     }
 
-    private func closeSession() { camera?.requestCloseSession() }
+    private func closeSession() {
+        guard !closingRequested, let camera else { return }
+        closingRequested = true
+        camera.requestCloseSession()
+    }
 
     private func failAll(_ error: any Error) {
         timer?.cancel(); timer = nil
@@ -153,6 +189,8 @@ import BoothCore
     private func removed(_ device: ICDevice) {
         guard device === camera else { return }
         failAll(BoothError.uncertainCapture("카메라 연결이 해제되었습니다. 받은 사진은 보존했습니다."))
+        finishClose(BoothError.unavailable("카메라 연결이 해제되었습니다."))
+        closingRequested = false
         camera = nil; connectionID = nil; isOpen = false; needsReplug = false; name = "카메라 연결 해제"
         onLog?("USB disconnected")
         onDisconnect?(); onChange?()
@@ -174,7 +212,7 @@ extension USBTransport: @preconcurrency ICDeviceBrowserDelegate, @preconcurrency
         guard device === camera else { return }
         guard let continuation = opener else {
             // A timed out open must not silently reopen a session.
-            if error == nil { device.requestCloseSession() }
+            if error == nil { needsReplug = true; closeSession() }
             return
         }
         timer?.cancel(); timer = nil; opener = nil; openID = nil
@@ -186,13 +224,22 @@ extension USBTransport: @preconcurrency ICDeviceBrowserDelegate, @preconcurrency
     func device(_ device: ICDevice, didCloseSessionWithError error: (any Error)?) {
         guard device === camera else { return }
         isOpen = false
+        closingRequested = false
+        if error == nil { needsReplug = false }
         failAll(error ?? BoothError.unavailable("USB 세션이 닫혔습니다."))
-        onDisconnect?(); onChange?()
+        if closer != nil {
+            finishClose(error)
+        } else {
+            onDisconnect?(); onChange?()
+        }
     }
 
     func device(_ device: ICDevice, didEncounterError error: (any Error)?) {
         guard device === camera, let error else { return }
-        failAll(error); isOpen = false; onDisconnect?(); onChange?()
+        failAll(error); isOpen = false; needsReplug = true
+        finishClose(error)
+        closeSession()
+        onDisconnect?(); onChange?()
     }
     nonisolated func deviceDidBecomeReady(withCompleteContentCatalog device: ICCameraDevice) {}
     nonisolated func cameraDeviceDidRemoveAccessRestriction(_ device: ICDevice) {}
