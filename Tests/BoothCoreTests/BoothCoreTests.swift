@@ -458,9 +458,36 @@ func customizationPersistsUploadsAndSurvivesGuestReset() throws {
     try expectError { try relaunched.load() }
 }
 
+func finishedPhotosSurviveResetAndKeepEveryComposition() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = try SessionStore(root: root.appendingPathComponent("sessions"))
+    let archiveRoot = root.appendingPathComponent("documents/finished")
+    let archive = try PhotoArchive(root: archiveRoot)
+    var session = BoothSession()
+    try store.save(session)
+    let first = Data("finished JPEG one".utf8), second = Data("finished JPEG two".utf8)
+    let firstURL = try archive.save(first, sessionID: session.id, digest: "aa")
+    try expect(try archive.save(first, sessionID: session.id, digest: "aa") == firstURL)
+    try expect(try archive.photos().count == 1)
+    try Data("damaged".utf8).write(to: firstURL)
+    try archive.save(first, sessionID: session.id, digest: "aa")
+    try expect(try Data(contentsOf: firstURL) == first)
+    let secondURL = try archive.save(second, sessionID: session.id, digest: "bb")
+    try store.delete(session)
+    try store.save(BoothSession())
+    let relaunched = try PhotoArchive(root: archiveRoot)
+    try expect(try relaunched.photos().count == 2)
+    try expect(try Data(contentsOf: firstURL) == first)
+    try expect(try Data(contentsOf: secondURL) == second)
+    try expectError { try archive.save(first, sessionID: session.id, digest: "../escape") }
+}
+
 #if PORTABLE_TEST_RUNNER
 @main struct PortableCoreChecks {
     @MainActor static func main() async throws {
+        try finishedPhotosSurviveResetAndKeepEveryComposition()
+        print("PASS finished photos survive reset/relaunch, retain variants, and repair damaged retries")
         try malformedPTPResponsesAndTruncatedDescriptorsAreRejected()
         print("PASS malformedPTPResponsesAndTruncatedDescriptorsAreRejected")
         try jpegLengthAndFormatProtectAgainstPartialTransfer()
@@ -499,6 +526,7 @@ func customizationPersistsUploadsAndSurvivesGuestReset() throws {
 }
 #else
 @Suite struct CoreChecks {
+    @Test func finishedPhotoPersistence() throws { try finishedPhotosSurviveResetAndKeepEveryComposition() }
     @Test func customizationPersistence() throws { try customizationPersistsUploadsAndSurvivesGuestReset() }
     @Test func automaticConnection() throws { try automaticConnectionDefersAndDeduplicatesAttachments() }
     @Test @MainActor func noSetupExposure() async throws { try await connectionAndLiveViewNeverTakeDiagnosticPhoto() }

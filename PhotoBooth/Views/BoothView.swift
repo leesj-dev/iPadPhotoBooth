@@ -36,6 +36,7 @@ private struct BoothSecondaryButtonStyle: ButtonStyle {
 
 struct BoothView: View {
     @Bindable var model: BoothModel
+    @State private var savedPhotos = false
     @State private var equipment = false
     @State private var reset = false
     @State private var demo = false
@@ -74,13 +75,14 @@ struct BoothView: View {
         .foregroundStyle(.white).tint(.white).preferredColorScheme(.dark)
         .statusBarHidden(model.stage == .capture)
         .persistentSystemOverlays(model.stage == .capture ? .hidden : .automatic)
+        .sheet(isPresented: $savedPhotos) { SavedPhotosView(model: model).preferredColorScheme(.dark) }
         .sheet(isPresented: $equipment) { EquipmentView(model: model).preferredColorScheme(.dark) }
         .fullScreenCover(item: $inspectedShot) { shot in
             PhotoInspectionView(model: model, initialShot: shot)
         }
-        .confirmationDialog("현재 사진을 삭제하고 새로 촬영할까요?", isPresented: $reset, titleVisibility: .visible) {
-            Button("사진 삭제 후 새로 시작", role: .destructive) { model.newGuest(demo: false) }
-        } message: { Text("촬영한 사진과 인쇄 이미지가 삭제됩니다.") }
+        .confirmationDialog("새 촬영을 시작할까요?", isPresented: $reset, titleVisibility: .visible) {
+            Button("새 촬영 시작", role: .destructive) { model.newGuest(demo: false) }
+        } message: { Text("촬영 원본은 정리하며, 완성 사진은 보관함에 남습니다.") }
         .confirmationDialog("현재 세션을 삭제하고 데모를 시작할까요?", isPresented: $demo, titleVisibility: .visible) {
             Button("데모 시작", role: .destructive) { model.newGuest(demo: true) }
         }
@@ -403,6 +405,7 @@ struct BoothView: View {
                 .background(PrintAnchor { anchor = $0 }.frame(width: 1, height: 1))
             Button("사진 다시 선택") { model.stage = .selection }
                 .buttonStyle(BoothSecondaryButtonStyle()).disabled(model.busy)
+            if model.compositeSaved { Label("iPad에 저장됨 · 완성 사진 보관함", systemImage: "internaldrive").font(.callout) }
             if model.session.printState == .submitted { Label("인쇄 요청됨", systemImage: "checkmark.circle").font(.callout) }
             if model.session.printState == .uncertain { Label("이전 출력 확인 필요", systemImage: "exclamationmark.triangle").font(.callout) }
         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -410,6 +413,11 @@ struct BoothView: View {
 
     private var footer: some View {
         HStack(spacing: 12) {
+            Button("완성 사진") {
+                do { try model.refreshSavedPhotos(); savedPhotos = true }
+                catch { model.message = error.localizedDescription }
+            }.buttonStyle(BoothSecondaryButtonStyle(compact: true)).frame(width: 130)
+                .disabled(model.busy)
             Spacer(minLength: 0)
             Button("데모") { demo = true }
                 .buttonStyle(BoothSecondaryButtonStyle(compact: true)).frame(width: 100)
@@ -733,5 +741,79 @@ private struct CustomizationView: View {
         )) {
             Button("확인", role: .cancel) { errorMessage = nil }
         } message: { Text(errorMessage ?? "") }
+    }
+}
+
+
+private struct SavedPhotosView: View {
+    @Bindable var model: BoothModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List(model.savedPhotos) { photo in
+                NavigationLink {
+                    SavedPhotoDetail(model: model, photo: photo)
+                } label: {
+                    HStack(spacing: 16) {
+                        SavedPhotoThumbnail(photo: photo)
+                        Text(photo.createdAt.formatted(date: .abbreviated, time: .standard))
+                            .font(.headline)
+                    }
+                }
+            }
+            .overlay {
+                if model.savedPhotos.isEmpty {
+                    ContentUnavailableView("저장된 완성 사진이 없습니다", systemImage: "photo.stack",
+                                           description: Text("사진 4장을 합성하면 iPad에 자동 저장됩니다."))
+                }
+            }
+            .navigationTitle("완성 사진")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("닫기") { dismiss() }.disabled(model.busy) } }
+        }.interactiveDismissDisabled(model.busy)
+    }
+}
+
+private struct SavedPhotoThumbnail: View {
+    let photo: SavedPhoto
+    @State private var image: UIImage?
+
+    var body: some View {
+        Group {
+            if let image { Image(uiImage: image).resizable().scaledToFit() }
+            else { Image(systemName: "photo") }
+        }.frame(width: 120, height: 80)
+            .task(id: photo.id) { image = PhotoRenderer.thumbnail(url: photo.url, maxPixel: 240) }
+    }
+}
+
+private struct SavedPhotoDetail: View {
+    @Bindable var model: BoothModel
+    let photo: SavedPhoto
+    @State private var image: UIImage?
+    @State private var anchor: UIView?
+    @State private var reprint = false
+
+    var body: some View {
+        VStack(spacing: 24) {
+            if let image {
+                Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: .infinity)
+            } else {
+                ContentUnavailableView("사진을 열 수 없습니다", systemImage: "photo")
+            }
+            if let message = model.message { Text(message).font(.callout).multilineTextAlignment(.center) }
+            Button { reprint = true } label: { Label("인쇄", systemImage: "printer") }
+                .buttonStyle(BoothPrimaryButtonStyle()).disabled(model.busy || image == nil)
+                .background(PrintAnchor { anchor = $0 }.frame(width: 1, height: 1))
+            ShareLink(item: photo.url) { Label("사진 내보내기", systemImage: "square.and.arrow.up") }
+                .disabled(model.busy)
+            Text("원본 크기로 iPad에 저장된 사진입니다.").font(.caption).foregroundStyle(.secondary)
+        }.padding(24)
+            .navigationTitle(photo.createdAt.formatted(date: .abbreviated, time: .shortened))
+            .navigationBarBackButtonHidden(model.busy)
+            .task(id: photo.id) { image = PhotoRenderer.thumbnail(url: photo.url, maxPixel: PhotoFraming.previewMaxPixel) }
+            .confirmationDialog("출력물을 확인한 뒤 인쇄하세요", isPresented: $reprint, titleVisibility: .visible) {
+                Button("인쇄") { if let anchor { model.printSavedPhoto(photo, from: anchor) } }
+            } message: { Text("인쇄 요청이 완료되어도 실제 출력은 실패할 수 있습니다.") }
     }
 }

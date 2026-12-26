@@ -153,3 +153,41 @@ public struct SessionStore {
         }
     }
 }
+
+/// Finished prints have their own lifetime, independent of the disposable capture session.
+public struct SavedPhoto: Identifiable, Sendable {
+    public let url: URL
+    public let createdAt: Date
+    public var id: String { url.lastPathComponent }
+}
+
+public struct PhotoArchive {
+    public let root: URL
+
+    public init(root: URL) throws {
+        self.root = root
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    @discardableResult
+    public func save(_ data: Data, sessionID: UUID, digest: String) throws -> URL {
+        guard !data.isEmpty, !digest.isEmpty, digest.allSatisfy({ $0.isHexDigit }) else {
+            throw BoothError.invalidPacket("완성 사진 저장 데이터 오류")
+        }
+        let url = root.appendingPathComponent("\(sessionID.uuidString)-\(digest).jpg")
+        // An identical retry repairs a damaged file too; never overwrite a different composition.
+        if (try? Data(contentsOf: url)) != data { try data.write(to: url, options: .atomic) }
+        return url
+    }
+
+    public func photos() throws -> [SavedPhoto] {
+        try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.creationDateKey, .isRegularFileKey], options: .skipsHiddenFiles)
+            .filter { $0.pathExtension.lowercased() == "jpg" }
+            .compactMap { url in
+                let values = try url.resourceValues(forKeys: [.creationDateKey, .isRegularFileKey])
+                guard values.isRegularFile == true else { return nil }
+                return SavedPhoto(url: url, createdAt: values.creationDate ?? .distantPast)
+            }
+            .sorted { $0.createdAt > $1.createdAt }
+    }
+}

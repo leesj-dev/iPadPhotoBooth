@@ -24,6 +24,8 @@ enum BoothStage { case welcome, capture, selection, preview }
     var logs: [String] = []
     var thumbnails: [UUID: UIImage] = [:]
     var composite: UIImage?
+    private(set) var savedPhotos: [SavedPhoto] = []
+    private(set) var compositeSaved = false
     var diagnosticImage: UIImage?
     var liveViewRotation = LiveViewRotation.load()
     var liveViewImage: UIImage?
@@ -34,6 +36,7 @@ enum BoothStage { case welcome, capture, selection, preview }
     var restoreFailed = false
     var transferSummary = "JPEG 점검 촬영 전"
     @ObservationIgnored private var lastLiveViewData: Data?
+    @ObservationIgnored private var archive: PhotoArchive?
     @ObservationIgnored private var store: SessionStore?
     @ObservationIgnored private var customizationStore: CustomizationStore?
     @ObservationIgnored private let transport = USBTransport()
@@ -44,7 +47,7 @@ enum BoothStage { case welcome, capture, selection, preview }
     @ObservationIgnored private var discovering = false
     @ObservationIgnored let printer = AirPrinter()
 
-    init() {
+    init(storageRoot: URL? = nil) {
         camera = SonyCamera(transport: transport)
         transport.onChange = { [weak self] in
             guard let self else { return }
@@ -64,7 +67,11 @@ enum BoothStage { case welcome, capture, selection, preview }
             if self.capturing { self.stop() }
         }
         do {
-            let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            let support = try storageRoot?.appendingPathComponent("Application Support")
+                ?? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            let documents = try storageRoot?.appendingPathComponent("Documents")
+                ?? FileManager.default.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            archive = try PhotoArchive(root: documents.appendingPathComponent("완성 사진"))
             store = try SessionStore(root: support.appendingPathComponent("BoothSessions"))
             let operatorStore = try CustomizationStore(root: support.appendingPathComponent("BoothCustomization"))
             customizationStore = operatorStore
@@ -99,7 +106,14 @@ enum BoothStage { case welcome, capture, selection, preview }
                     if saved.compositeLayoutVersion == PhotoFraming.layoutVersion,
                        saved.compositeCustomizationRevision == customization.revision,
                        (image.size.width > image.size.height) == (template.width > template.height) {
-                        composite = image
+                        do {
+                            try archiveCurrentComposite()
+                            composite = image
+                        } catch {
+                            // A full disk must not lock the operator out; the source shots and selection are intact.
+                            stage = .selection
+                            message = "완성 사진 저장 실패: \(error.localizedDescription) 저장 공간을 확보한 뒤 선택 완료를 다시 누르세요."
+                        }
                     } else {
                         // Keep the old file and print history; ask for a fresh composition using the new layout.
                         stage = .selection
@@ -107,6 +121,7 @@ enum BoothStage { case welcome, capture, selection, preview }
                 }
                 if saved.pendingShot != nil { message = "미확인 촬영이 남아 있습니다. 장비 패널에서 JPEG 수신 복구를 먼저 확인하세요." }
             } else { try persist() }
+            try refreshSavedPhotos()
         } catch { restoreFailed = true; message = "초기화·복원 실패: \(error.localizedDescription). 기존 파일은 보존했습니다." }
     }
 
@@ -136,6 +151,7 @@ enum BoothStage { case welcome, capture, selection, preview }
         guard !busy, !restoreFailed, let customizationStore else {
             throw BoothError.unavailable("현재 작업을 마친 뒤 설정을 저장하세요.")
         }
+        try archiveCurrentComposite()
         if let overlayData { try PhotoRenderer.validateOverlay(overlayData) }
         customization = try customizationStore.save(draft, overlayData: overlayData)
         reloadTemplatePreview()
@@ -144,6 +160,7 @@ enum BoothStage { case welcome, capture, selection, preview }
         session.compositeLayoutVersion = nil
         session.compositeCustomizationRevision = nil
         composite = nil
+        compositeSaved = false
         stage = session.shots.count == 8 ? .selection : .welcome
         saveReportingError()
     }
@@ -374,9 +391,10 @@ enum BoothStage { case welcome, capture, selection, preview }
 
     func stop() { task?.cancel() }
 
-    func toggle(_ id: UUID) { session.toggle(id); composite = nil; saveReportingError() }
+    func toggle(_ id: UUID) { session.toggle(id); composite = nil; compositeSaved = false; saveReportingError() }
     func compose() {
         guard !busy, let store, let template = selectedTemplate else { return }
+        message = nil
         do {
             let data = try PhotoRenderer.compose(session: session, store: store, template: template, overlayDirectory: customOverlayDirectory)
             _ = try store.saveImage(data, name: "composite.jpg", session: session)
@@ -385,6 +403,7 @@ enum BoothStage { case welcome, capture, selection, preview }
             session.compositeCustomizationRevision = customization.revision
             if ![.submitted, .uncertain, .failed].contains(session.printState) { session.printState = .notSent }
             try persist()
+            try archiveCurrentComposite()
             composite = PhotoRenderer.thumbnail(url: try store.file("composite.jpg", in: session), maxPixel: PhotoFraming.previewMaxPixel)
             stage = .preview
         } catch { message = error.localizedDescription }
@@ -393,6 +412,7 @@ enum BoothStage { case welcome, capture, selection, preview }
     func printPhoto(from view: UIView) {
         guard !busy, !session.isDemo, let store, let file = session.compositeFile else { return }
         do {
+            try archiveCurrentComposite()
             let data = try Data(contentsOf: store.file(file, in: session))
             session.printState = .presenting; try persist(); busy = true
             printer.present(data: data, from: view, jobName: customization.headerTitle) { [weak self] state, error in
@@ -407,11 +427,44 @@ enum BoothStage { case welcome, capture, selection, preview }
     func newGuest(demo: Bool) {
         guard !busy, !restoreFailed, session.pendingShot == nil, !diagnosticPending else { return }
         do {
-            if let store { try store.delete(session) }
-            session = BoothSession(isDemo: demo)
-            try persist()
-            thumbnails = [:]; composite = nil; stage = .welcome; message = nil
+            try archiveCurrentComposite()
+            let previous = session
+            let next = BoothSession(isDemo: demo)
+            guard let store else { throw BoothError.unavailable("로컬 저장소 초기화 실패") }
+            try store.save(next)
+            session = next
+            do { try store.delete(previous) } catch { log("이전 세션 정리 실패: \(error.localizedDescription)") }
+            thumbnails = [:]; composite = nil; compositeSaved = false; stage = .welcome; message = nil
             if !demo { refreshCamera() }
+        } catch { message = error.localizedDescription }
+    }
+
+    func refreshSavedPhotos() throws {
+        guard let archive else { throw BoothError.unavailable("완성 사진 보관함을 열 수 없습니다.") }
+        savedPhotos = try archive.photos()
+    }
+
+    private func archiveCurrentComposite() throws {
+        guard !session.isDemo, let file = session.compositeFile else { return }
+        guard let store, let archive else { throw BoothError.unavailable("완성 사진을 저장할 수 없습니다.") }
+        let data = try Data(contentsOf: store.file(file, in: session))
+        try archive.save(data, sessionID: session.id, digest: PhotoRenderer.digest(data))
+        compositeSaved = true
+        try refreshSavedPhotos()
+    }
+
+    func printSavedPhoto(_ photo: SavedPhoto, from view: UIView) {
+        guard !busy else { return }
+        do {
+            let data = try Data(contentsOf: photo.url)
+            try PhotoRenderer.validate(data)
+            busy = true
+            printer.present(data: data, from: view, jobName: customization.headerTitle) { [weak self] state, error in
+                guard let self else { return }
+                self.busy = false
+                self.message = error ?? (state == .submitted ? "인쇄 요청됨" : "인쇄 취소됨")
+                self.connectAutomatically()
+            }
         } catch { message = error.localizedDescription }
     }
 
