@@ -35,6 +35,15 @@ enum PhotoRenderer {
         }
         return centerCrop(image)
     }
+    static func importJPEG(_ data: Data) throws -> Data {
+        try validate(data)
+        guard let image = thumbnail(data: data, maxPixel: 7500),
+              let jpeg = image.jpegData(compressionQuality: 0.96) else {
+            throw BoothError.unavailable("갤러리 사진을 JPEG로 변환할 수 없습니다.")
+        }
+        return jpeg
+    }
+
     static func validate(_ data: Data) throws {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               CGImageSourceGetCount(source) == 1,

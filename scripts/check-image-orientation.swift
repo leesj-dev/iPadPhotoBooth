@@ -56,6 +56,20 @@ import BoothCore
             let oriented = PhotoRenderer.liveViewImage(tagged as Data, rotation: rotation)!
             precondition(oriented.size == CGSize(width: 40, height: 30) && oriented.imageOrientation == .up)
         }
+        let library = PhotoRenderer.demoJPEG(index: 1)
+        let normalized = try PhotoRenderer.importJPEG(library)
+        try PhotoRenderer.validate(normalized)
+        let libraryImage = UIImage(data: normalized)!
+        precondition(libraryImage.size == CGSize(width: 1200, height: 900) && libraryImage.imageOrientation == .up)
+        let portraitLibrary = NSMutableData()
+        let portraitDestination = CGImageDestinationCreateWithData(portraitLibrary, UTType.jpeg.identifier as CFString, 1, nil)!
+        CGImageDestinationAddImage(portraitDestination, UIImage(data: library)!.cgImage!, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        precondition(CGImageDestinationFinalize(portraitDestination))
+        let normalizedPortrait = UIImage(data: try PhotoRenderer.importJPEG(portraitLibrary as Data))!
+        precondition(normalizedPortrait.size == CGSize(width: 900, height: 1200) && normalizedPortrait.imageOrientation == .up)
+        let png = UIImage(data: library)!.pngData()!
+        try PhotoRenderer.validate(PhotoRenderer.importJPEG(png))
+        print("PASS gallery JPEG/PNG import preserves orientation and produces a printable JPEG")
         let demo = PhotoRenderer.liveViewImage(PhotoRenderer.demoJPEG(index: 0))!
         precondition(demo.size == CGSize(width: 1200, height: 900) && demo.imageOrientation == .up)
         print("PASS EXIF portrait is not rotated twice and landscape demo stays landscape")

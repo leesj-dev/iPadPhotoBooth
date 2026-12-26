@@ -481,6 +481,13 @@ func finishedPhotosSurviveResetAndKeepEveryComposition() throws {
     try expect(try Data(contentsOf: firstURL) == first)
     try expect(try Data(contentsOf: secondURL) == second)
     try expectError { try archive.save(first, sessionID: session.id, digest: "../escape") }
+    session.importedFromLibrary = true
+    try store.save(session)
+    try expect(try store.load()?.importedFromLibrary == true)
+    var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(session)) as! [String: Any]
+    legacy.removeValue(forKey: "importedFromLibrary")
+    let decoded = try JSONDecoder().decode(BoothSession.self, from: JSONSerialization.data(withJSONObject: legacy))
+    try expect(decoded.importedFromLibrary == nil)
 }
 
 #if PORTABLE_TEST_RUNNER

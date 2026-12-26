@@ -1,4 +1,5 @@
 import SwiftUI
+import PhotosUI
 import UniformTypeIdentifiers
 import ImageIO
 import BoothCore
@@ -37,6 +38,8 @@ private struct BoothSecondaryButtonStyle: ButtonStyle {
 struct BoothView: View {
     @Bindable var model: BoothModel
     @State private var savedPhotos = false
+    @State private var pickingPhotos = false
+    @State private var pickedPhotos: [PhotosPickerItem] = []
     @State private var equipment = false
     @State private var reset = false
     @State private var demo = false
@@ -75,6 +78,13 @@ struct BoothView: View {
         .foregroundStyle(.white).tint(.white).preferredColorScheme(.dark)
         .statusBarHidden(model.stage == .capture)
         .persistentSystemOverlays(model.stage == .capture ? .hidden : .automatic)
+        .photosPicker(isPresented: $pickingPhotos, selection: $pickedPhotos, maxSelectionCount: 8,
+                      selectionBehavior: .ordered, matching: .images, preferredItemEncoding: .compatible)
+        .onChange(of: pickedPhotos) { _, items in
+            guard !items.isEmpty else { return }
+            model.importPhotos(items)
+            pickedPhotos = []
+        }
         .sheet(isPresented: $savedPhotos) { SavedPhotosView(model: model).preferredColorScheme(.dark) }
         .sheet(isPresented: $equipment) { EquipmentView(model: model).preferredColorScheme(.dark) }
         .fullScreenCover(item: $inspectedShot) { shot in
@@ -149,7 +159,7 @@ struct BoothView: View {
             Text("10초 간격으로 8장을 촬영합니다.\n이후 인쇄할 사진 4장을 선택하세요.")
                 .font(.title3).foregroundStyle(.secondary).lineSpacing(6)
             VStack(alignment: .leading, spacing: 12) {
-                if model.session.shots.count < 8 {
+                if model.session.shots.count < 8 && model.session.importedFromLibrary != true {
                     Button(action: model.start) {
                         HStack { Text(model.session.shots.isEmpty ? "촬영 시작" : "촬영 이어서"); Spacer(); Image(systemName: "arrow.up.right") }
                             .padding(.horizontal, 24)
@@ -279,7 +289,7 @@ struct BoothView: View {
     private func selection(wide: Bool) -> some View {
         VStack(alignment: .leading, spacing: wide ? 12 : 20) {
             HStack(alignment: .firstTextBaseline) {
-                Text("사진 4장 선택")
+                Text("사진 4장 · 배치 순서 선택")
                     .font(.system(size: wide ? 30 : 36, weight: .bold, design: .rounded)).tracking(-1)
                 Spacer()
                 Text("\(model.session.selection.count) / 4")
@@ -304,7 +314,7 @@ struct BoothView: View {
             let gap: CGFloat = 12
             let aspect = galleryAspectRatio
             let columns = wide ? 4 : bestGalleryColumns(size: geometry.size, aspect: aspect)
-            let rows = (8 + columns - 1) / columns
+            let rows = (model.session.shots.count + columns - 1) / columns
             let width = max(0, min((geometry.size.width - CGFloat(columns - 1) * gap - 8) / CGFloat(columns),
                                    (geometry.size.height - CGFloat(rows - 1) * gap - 8) / CGFloat(rows) * aspect))
             VStack(spacing: gap) {
@@ -327,9 +337,10 @@ struct BoothView: View {
 
     private func bestGalleryColumns(size: CGSize, aspect: CGFloat) -> Int {
         // Keep all eight visible in portrait too, choosing the largest 4:3 image area.
-        (2...4).max { left, right in
+        let count = model.session.shots.count
+        return (2...4).max { left, right in
             func imageWidth(columns: Int) -> CGFloat {
-                let rows = (8 + columns - 1) / columns
+                let rows = (count + columns - 1) / columns
                 return min((size.width - CGFloat(columns - 1) * 12 - 8) / CGFloat(columns),
                            (size.height - CGFloat(rows - 1) * 12 - 8) / CGFloat(rows) * aspect)
             }
@@ -418,6 +429,9 @@ struct BoothView: View {
                 catch { model.message = error.localizedDescription }
             }.buttonStyle(BoothSecondaryButtonStyle(compact: true)).frame(width: 130)
                 .disabled(model.busy)
+            Button("갤러리에서 선택") { pickingPhotos = true }
+                .buttonStyle(BoothSecondaryButtonStyle(compact: true)).frame(width: 160)
+                .disabled(model.busy || model.restoreFailed || model.session.pendingShot != nil || model.diagnosticPending)
             Spacer(minLength: 0)
             Button("데모") { demo = true }
                 .buttonStyle(BoothSecondaryButtonStyle(compact: true)).frame(width: 100)
@@ -454,7 +468,7 @@ private struct PhotoInspectionView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("\((model.session.shots.first(where: { $0.id == currentID })?.index ?? 0) + 1) / 8")
+                Text("\((model.session.shots.first(where: { $0.id == currentID })?.index ?? 0) + 1) / \(model.session.shots.count)")
                     .font(.title3.monospacedDigit().weight(.semibold))
                 Spacer()
                 Button { dismiss() } label: {

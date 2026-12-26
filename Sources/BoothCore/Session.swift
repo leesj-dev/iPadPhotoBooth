@@ -33,6 +33,7 @@ public struct BoothSession: Identifiable, Codable, Sendable {
     public let id: UUID
     public let createdAt: Date
     public var isDemo: Bool
+    public var importedFromLibrary: Bool?
     public private(set) var shots: [Shot] = []
     public private(set) var selection: [UUID] = []
     public var pendingShot: PendingShot?

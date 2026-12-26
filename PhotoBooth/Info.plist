@@ -12,7 +12,7 @@
   <key>LSSupportsOpeningDocumentsInPlace</key><true/>
   <key>LSRequiresIPhoneOS</key><true/>
   <key>NSCameraUsageDescription</key><string>USB로 연결한 Sony 카메라를 제어하고 촬영합니다.</string>
-  <key>NSPhotoLibraryUsageDescription</key><string>연결한 카메라의 촬영 JPEG를 iPad로 가져와 사진을 합성합니다. 완성 사진은 앱 보관함에 저장합니다.</string>
+  <key>NSPhotoLibraryUsageDescription</key><string>연결한 카메라의 촬영 JPEG와 선택한 갤러리 사진을 가져와 합성합니다. 완성 사진은 앱 보관함에 저장합니다.</string>
   <key>NSLocalNetworkUsageDescription</key><string>같은 네트워크의 AirPrint 지원 프린터를 찾아 사진을 인쇄합니다.</string>
   <key>NSBonjourServices</key><array><string>_ipp._tcp</string><string>_ipps._tcp</string></array>
   <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>

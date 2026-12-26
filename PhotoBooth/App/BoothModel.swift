@@ -1,5 +1,6 @@
 import SwiftUI
 import Observation
+import PhotosUI
 import BoothCore
 
 enum BoothStage { case welcome, capture, selection, preview }
@@ -98,7 +99,7 @@ enum BoothStage { case welcome, capture, selection, preview }
                     try store?.save(saved)
                 }
                 session = saved
-                stage = saved.compositeFile == nil ? (saved.shots.count == 8 ? .selection : .welcome) : .preview
+                stage = saved.compositeFile == nil ? ((saved.shots.count == 8 || saved.importedFromLibrary == true) ? .selection : .welcome) : .preview
                 for shot in saved.shots { thumbnails[shot.id] = image(shot) }
                 if let file = saved.compositeFile, let store,
                    let image = PhotoRenderer.thumbnail(url: try store.file(file, in: saved), maxPixel: PhotoFraming.previewMaxPixel),
@@ -127,7 +128,7 @@ enum BoothStage { case welcome, capture, selection, preview }
 
     var canStart: Bool {
         !busy && !restoreFailed && session.pendingShot == nil && !diagnosticPending
-        && session.shots.count < 8 && (session.isDemo || (cameraReady && liveViewReady))
+        && session.importedFromLibrary != true && session.shots.count < 8 && (session.isDemo || (cameraReady && liveViewReady))
     }
 
     var selectedTemplate: PhotoTemplate? {
@@ -161,7 +162,7 @@ enum BoothStage { case welcome, capture, selection, preview }
         session.compositeCustomizationRevision = nil
         composite = nil
         compositeSaved = false
-        stage = session.shots.count == 8 ? .selection : .welcome
+        stage = (session.shots.count == 8 || session.importedFromLibrary == true) ? .selection : .welcome
         saveReportingError()
     }
 
@@ -466,6 +467,50 @@ enum BoothStage { case welcome, capture, selection, preview }
                 self.connectAutomatically()
             }
         } catch { message = error.localizedDescription }
+    }
+
+    func importPhotos(_ items: [PhotosPickerItem]) {
+        guard !busy, !restoreFailed, session.pendingShot == nil, !diagnosticPending else { return }
+        guard (4...8).contains(items.count) else {
+            message = "갤러리에서 사진을 4~8장 선택하세요."
+            return
+        }
+        operate {
+            guard let store = self.store else { throw BoothError.unavailable("로컬 저장소 초기화 실패") }
+            try self.archiveCurrentComposite()
+            var imported = BoothSession()
+            imported.importedFromLibrary = true
+            var previews: [UUID: UIImage] = [:]
+            // Build off to the side: a failed iCloud download leaves the current session intact.
+            do {
+                for (index, item) in items.enumerated() {
+                    try Task.checkCancellation()
+                    guard let source = try await item.loadTransferable(type: Data.self) else {
+                        throw BoothError.unavailable("갤러리 사진을 가져올 수 없습니다. iCloud 다운로드 상태를 확인하세요.")
+                    }
+                    let data = try PhotoRenderer.importJPEG(source)
+                    let pending = PendingShot(index: index)
+                    imported.pendingShot = pending
+                    let name = "\(pending.id.uuidString).jpg"
+                    let url = try store.saveImage(data, name: name, session: imported)
+                    try imported.append(Shot(id: pending.id, index: index, file: name, sourceName: "갤러리 사진 \(index + 1)",
+                                             byteCount: data.count, transferSeconds: 0, digest: PhotoRenderer.digest(data)))
+                    previews[pending.id] = PhotoRenderer.framedThumbnail(url: url, maxPixel: 1200)
+                }
+                try Task.checkCancellation()
+                try store.save(imported)
+            } catch {
+                try? store.delete(imported)
+                throw error
+            }
+            let previous = self.session
+            self.session = imported
+            self.thumbnails = previews
+            self.composite = nil; self.compositeSaved = false
+            self.stage = .selection
+            self.message = "사진 4장을 배치할 순서대로 누르세요."
+            do { try store.delete(previous) } catch { self.log("이전 세션 정리 실패: \(error.localizedDescription)") }
+        }
     }
 
     private func accept(data: Data, sourceName: String, seconds: Double, pending: PendingShot) throws {
